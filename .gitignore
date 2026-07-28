@@ -62,3 +62,11 @@ toh_transformer/sae_old_analysis_output/
 
 # Tool-managed state
 .claude/
+
+draw_sierpinski.py
+compute_pearson_qwen_generation.py
+compute_pearson_lrm.py
+baseline.py
+highlight_solved.py
+make_finetune_plot.py
+probe_old.py

@@ -50,6 +50,9 @@ class Config:
     # Stop after this many global steps regardless of epoch count. 0 = unused.
     # Set to e.g. 648 to match the original baseline budget on a larger dataset.
     max_steps: int = 0
+    # Weight on the language-modelling loss. 1.0 = standard. 0.0 = train on the
+    # alignment loss ONLY (no LM loss) — geometric/alignment-only regime.
+    lambda_lm: float = 1.0
 
     # ── alignment_loss only ────────────────────────────────────────────────
     # CSV of layer indices that receive alignment-loss gradient.
@@ -109,6 +112,9 @@ def parse_args(argv: Optional[list] = None) -> Config:
     p.add_argument("--eval_every_steps", type=int, default=100)
     p.add_argument("--train_file", default="train.jsonl",
                    help="Training data filename inside --data_dir.")
+    p.add_argument("--lambda_lm", type=float, default=1.0,
+                   help="Weight on the LM loss. 0 = alignment-loss-only "
+                        "(no LM loss).")
     p.add_argument("--max_steps", type=int, default=0,
                    help="Hard cap on global training steps. 0 = unused.")
     p.add_argument("--alignment_band",

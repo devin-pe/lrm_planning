@@ -9,6 +9,7 @@ import os
 import re
 import json
 import time
+import concurrent.futures
 from datetime import datetime
 from openai import OpenAI
 from planning import (
@@ -72,6 +73,11 @@ def _parse_disk_range(value: str) -> list[int]:
 client = OpenAI(
     api_key=os.environ.get("VLLM_API_KEY", "EMPTY"),
     base_url=VLLM_BASE_URL,
+    # Generous per-request timeout: a 32k-token generation under heavy
+    # concurrent batching can take well over the SDK default. Override with
+    # REQUEST_TIMEOUT (seconds).
+    timeout=float(os.environ.get("REQUEST_TIMEOUT", "3600")),
+    max_retries=int(os.environ.get("REQUEST_MAX_RETRIES", "2")),
 )
 
 
@@ -95,7 +101,6 @@ def query_model(system_prompt: str, user_prompt: str, max_tokens: int = None) ->
     if max_tokens is None:
         max_tokens = MAX_TOKENS
     try:
-        print(f"  Sending request to {MODEL_NAME} (max_tokens={max_tokens})...", flush=True)
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=[
@@ -189,15 +194,17 @@ def main():
     total_problems = len(problems)
     results = []
 
-    for p in problems:
-        pid = p["problem_id"]
-        print(
-            f"\n[Problem {pid + 1}/{total_problems}] "
-            f"disks={p['num_disks']} "
-            f"initial={p['problem_info']['initial_state']} "
-            f"goal={p['problem_info']['goal_state']}"
-        )
+    max_concurrency = int(os.environ.get("MAX_CONCURRENCY", "64"))
+    print(
+        f"Dispatching {total_problems} problems with up to {max_concurrency} "
+        f"concurrent requests (vLLM continuous-batches them server-side)"
+    )
 
+    def process_problem(p):
+        """Run + validate one problem. Returns the result dict; also writes its
+        per-problem JSON. Safe to call from worker threads (own file, shared
+        thread-safe OpenAI client)."""
+        pid = p["problem_id"]
         start_time = time.time()
         response = query_model(
             p["system_prompt"], p["user_prompt"], max_tokens=max_tokens_for(p["num_disks"])
@@ -251,19 +258,42 @@ def main():
             "elapsed_seconds": round(elapsed, 2),
             "max_tokens": max_tokens_for(p["num_disks"]),
         }
-        results.append(result)
 
         out_path = os.path.join(run_dir, f"problem_{pid:03d}.json")
         with open(out_path, "w") as f:
             json.dump(result, f, indent=2)
 
-        print(
-            f"  Time: {elapsed:.1f}s | "
-            f"Tokens: {response.get('usage', {}).get('total_tokens', '?')} | "
-            f"Finish: {response.get('finish_reason', '?')} | "
-            f"Solved: {validation.get('solved', False)} | "
-            f"Violations: {validation.get('violations', '?')}"
-        )
+        return result
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency) as executor:
+        future_to_p = {executor.submit(process_problem, p): p for p in problems}
+        done = 0
+        for future in concurrent.futures.as_completed(future_to_p):
+            p = future_to_p[future]
+            done += 1
+            try:
+                result = future.result()
+            except Exception as e:  # keep going if a single problem crashes
+                print(
+                    f"[{done}/{total_problems}] problem {p['problem_id'] + 1} "
+                    f"(disks={p['num_disks']}) FAILED: {e}",
+                    flush=True,
+                )
+                continue
+            results.append(result)
+            v = result["validation"]
+            resp = result["response"]
+            print(
+                f"[{done}/{total_problems}] problem {p['problem_id'] + 1} "
+                f"disks={p['num_disks']} | "
+                f"Time: {result['elapsed_seconds']:.1f}s | "
+                f"Tokens: {resp.get('usage', {}).get('total_tokens', '?')} | "
+                f"Finish: {resp.get('finish_reason', '?')} | "
+                f"Solved: {v.get('solved', False)} | "
+                f"Optimal: {v.get('is_optimal', False)} | "
+                f"Violations: {v.get('violations', '?')}",
+                flush=True,
+            )
 
     combined_path = os.path.join(run_dir, "all_results.json")
     with open(combined_path, "w") as f:

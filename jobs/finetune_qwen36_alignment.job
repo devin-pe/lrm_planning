@@ -50,14 +50,16 @@ MAX_SEQ_LEN=${MAX_SEQ_LEN:-768}
 SEED=${SEED:-42}
 LOG_EVERY_STEPS=${LOG_EVERY_STEPS:-10}
 EVAL_EVERY_STEPS=${EVAL_EVERY_STEPS:-100}
+LAMBDA_LM=${LAMBDA_LM:-1.0}   # 0.0 = alignment-loss-only (no LM loss)
 
 ALIGNMENT_BAND=${ALIGNMENT_BAND:-30,31,32,33,34,35,36,37,38,39,40,41,42}
 ALPHA_ALIGNMENT=${ALPHA_ALIGNMENT:-1.0}
 LAMBDA_ALIGNMENT_TARGET=${LAMBDA_ALIGNMENT_TARGET:-0.10}
 LAMBDA_WARMUP_FRAC=${LAMBDA_WARMUP_FRAC:-0.20}
 
-# Caches default to a subdir of $OUTPUT_DIR so each run has its own.
-CACHE_DIR=${CACHE_DIR:-$OUTPUT_DIR/precompute_cache}
+# Caches default to a per-run subdir on SCRATCH (they can be tens of GB for a
+# wide band and would blow the home quota). Keep them off /home.
+CACHE_DIR=${CACHE_DIR:-/scratch-shared/dpereira/align_precompute/$(basename "$OUTPUT_DIR")}
 CENTROIDS_CACHE=${CENTROIDS_CACHE:-$CACHE_DIR/state_centroids.pt}
 H_BASELINE_CACHE=${H_BASELINE_CACHE:-$CACHE_DIR/h_baseline_supervised.pt}
 
@@ -140,6 +142,7 @@ CMD=(accelerate launch
     --output_dir "$OUTPUT_DIR"
     --log_every_steps "$LOG_EVERY_STEPS"
     --eval_every_steps "$EVAL_EVERY_STEPS"
+    --lambda_lm "$LAMBDA_LM"
 )
 if [[ "$REGIME" == "alignment_loss" ]]; then
   CMD+=(--alignment_band         "$ALIGNMENT_BAND")

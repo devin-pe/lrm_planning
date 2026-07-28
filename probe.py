@@ -42,6 +42,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=["float16", "bfloat16", "float32"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--layers", type=str, default=None,
+                        help="Comma-separated 1-indexed layer ids to probe "
+                             "(overrides select_layers). Note: layer L hooks "
+                             "decoder module L-1.")
     parser.add_argument("--epochs", type=int, default=2000)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--trained_transformer_best_layer", type=int, default=5)
@@ -478,9 +482,21 @@ def main() -> None:
 
     n_layers_total = int(lm_cfg.num_hidden_layers)
     hidden_size = int(lm_cfg.hidden_size)
-    layer_ids = select_layers(n_layers_total)
-    print(f"[INFO] num_hidden_layers={n_layers_total}")
-    print(f"[INFO] extracting layers={layer_ids}")
+    if args.layers:
+        # --layers values are 0-indexed decoder MODULE ids (matching the rest of
+        # the finetune code / geometric_only.py). probe.py's pipeline is 1-based,
+        # so hook module M via internal id M+1 but save/report under module id M.
+        module_ids = sorted(int(x) for x in args.layers.split(",") if x.strip())
+        layer_ids = [m + 1 for m in module_ids]
+        save_label = {m + 1: m for m in module_ids}
+        print(f"[INFO] num_hidden_layers={n_layers_total}")
+        print(f"[INFO] probing decoder modules (0-indexed)={module_ids} "
+              f"-> internal 1-based ids {layer_ids}")
+    else:
+        layer_ids = select_layers(n_layers_total)
+        save_label = {l: l for l in layer_ids}
+        print(f"[INFO] num_hidden_layers={n_layers_total}")
+        print(f"[INFO] extracting layers={layer_ids} (1-indexed)")
 
     print("[INFO] Extracting prefill hidden states at last prompt token")
     hidden_by_layer = extract_hidden_states_last_prompt_token(
@@ -529,9 +545,10 @@ def main() -> None:
         rho, nearest_state_acc, stress, mean_neighbor_rank, pearson = evaluate_layer(coords, true_dist, neighbor_sets)
         per_layer_coords[layer] = coords
 
+        lbl = save_label[layer]
         torch.save(
             {
-                "layer": layer,
+                "layer": lbl,
                 "state_dict": probe.state_dict(),
                 "probe_loss": float(probe_loss),
                 "spearman_rho": float(rho),
@@ -540,7 +557,7 @@ def main() -> None:
                 "mean_neighbor_rank": float(mean_neighbor_rank),
                 "stress": float(stress),
             },
-            out_dir / f"probe_layer_{layer}.pt",
+            out_dir / f"probe_layer_{lbl}.pt",
         )
 
         title = f"Qwen3-27B - Layer {layer} - Spearman={rho:.3f}"

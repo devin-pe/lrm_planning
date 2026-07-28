@@ -16,6 +16,7 @@ jobs/finetune_qwen36_alignment.job.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import random
@@ -392,16 +393,26 @@ def main() -> None:
                     alignment_state["capture"].clear()
                     n_sup = sum(1 for _ in batch["supervised_positions"])
 
-                outputs = model(
-                    input_ids=batch["input_ids"],
-                    attention_mask=batch["attention_mask"],
-                    labels=batch["labels"],
-                    output_hidden_states=False,
-                    use_cache=False,
-                )
+                # When lambda_lm == 0 (alignment-loss-only) the main forward is
+                # only needed to capture the pre-band activation (the band re-run
+                # detaches it), so run it under no_grad — this avoids building the
+                # full main backward graph, which is essential for an all-layer
+                # band (otherwise ~2x activation memory).
+                _lm_off = (cfg.lambda_lm == 0.0)
+                _fwd_ctx = torch.no_grad() if _lm_off else contextlib.nullcontext()
+                with _fwd_ctx:
+                    outputs = model(
+                        input_ids=batch["input_ids"],
+                        attention_mask=batch["attention_mask"],
+                        labels=batch["labels"],
+                        output_hidden_states=False,
+                        use_cache=False,
+                    )
                 lm_loss = outputs.loss
 
-                loss = lm_loss
+                # lambda_lm scales the LM loss; 0.0 = alignment-loss-only (no LM
+                # term in the graph at all).
+                loss = None if _lm_off else cfg.lambda_lm * lm_loss
 
                 # alignment_loss: band re-run on a detached pre-band activation
                 # → MSE to (h_baseline + α · direction[L][state]) at supervised
@@ -441,13 +452,19 @@ def main() -> None:
                     )
                     if align_raw is not None:
                         align_loss_v = float(align_raw.detach().float())
-                        loss = lm_loss + lambda_align_eff_v * align_raw.to(lm_loss.dtype)
+                        align_term = lambda_align_eff_v * align_raw.to(lm_loss.dtype)
+                        loss = align_term if loss is None else loss + align_term
                         # Aggregate diagnostics across the band for logging.
                         perturb_vals = list(align_diag["per_layer_perturbation_rms"].values())
                         dist_vals = list(align_diag["per_layer_dist_target_rms"].values())
                         align_perturb_rms = sum(perturb_vals) / max(len(perturb_vals), 1)
                         align_dist_target_rms = sum(dist_vals) / max(len(dist_vals), 1)
                         align_per_layer_perturb = align_diag["per_layer_perturbation_rms"]
+
+                if loss is None:
+                    # LM off and no supervised positions in this micro-batch;
+                    # nothing to optimise — skip it.
+                    continue
 
                 accelerator.backward(loss)
 
