@@ -52,6 +52,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=2000)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--enable_thinking", action="store_true",
+                   help="Render the prompt portion with enable_thinking=True (Gemma 4 "
+                        "reasoning mode). Must match the generate.py invocation that "
+                        "produced --generated_texts. No effect otherwise.")
     return p.parse_args()
 
 
@@ -152,18 +156,21 @@ def norm_dist(dist: np.ndarray) -> Tuple[np.ndarray, float, float]:
 
 # ── Prompt building (mirrors probe.py / generate.py) ──────────────────────────
 
-def build_prompt_str(tokenizer, state: State, state_idx: int, n_disks: int) -> str:
+def build_prompt_str(tokenizer, state: State, state_idx: int, n_disks: int,
+                     enable_thinking: bool = False) -> str:
     goal_pegs = [[], [], list(range(n_disks, 0, -1))]
     pegs = state_tuple_to_pegs(state, n_disks)
     system_prompt, user_prompt, _ = create_nonstandard_prompt(
         num_disks=n_disks, problem_id=state_idx, seed=0,
         initial_state_override=pegs, goal_state_override=goal_pegs,
     )
+    template_kwargs = {"enable_thinking": True} if enable_thinking else {}
     return tokenizer.apply_chat_template(
         [{"role": "system", "content": system_prompt},
          {"role": "user", "content": user_prompt}],
         tokenize=False,
         add_generation_prompt=True,
+        **template_kwargs,
     )
 
 
@@ -590,7 +597,8 @@ def main() -> None:
         print(f"  [{prob_idx+1:3d}/81] {state_key}  correct={state_is_correct[prob_idx]}", end=" ")
 
         # Build prompt string
-        prompt_text = build_prompt_str(tokenizer, state, prob_idx, n_disks)
+        prompt_text = build_prompt_str(tokenizer, state, prob_idx, n_disks,
+                                        enable_thinking=args.enable_thinking)
         full_text = prompt_text + gen_text
 
         # Tokenize for forward pass

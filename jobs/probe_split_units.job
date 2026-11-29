@@ -1,0 +1,99 @@
+#!/bin/bash
+
+#SBATCH --partition=rome
+#SBATCH --cpus-per-task=16
+#SBATCH --job-name=probe_split_units
+#SBATCH --ntasks=1
+#SBATCH --time=04:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/probe_split_units_%A.out
+
+# Split-unit comparison for the per-disk probes (reviewer question):
+# "Were probe training and evaluation separated by configurations or
+#  trajectories? Please clarify the splits and regularization."
+#
+# Re-runs the Position-C per-disk probes (and A/B for reference) from the SAVED
+# activations under three split units — sample (as submitted), configuration,
+# trajectory (GroupKFold by problem) — plus an L2-strength sweep. No GPU or
+# large-model forward passes are needed. Trajectory labels for the C entries
+# are reconstructed from the saved generated texts and verified exactly.
+#
+# Override at submission time, e.g.:
+#   sbatch --export=ALL,STAGES=qwen jobs/probe_split_units.job
+#   sbatch --export=ALL,FOLDS=10,SEEDS=0,1,2,3 jobs/probe_split_units.job
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+STAGES=${STAGES:-qwen,deepseek}
+FOLDS=${FOLDS:-5}
+SEEDS=${SEEDS:-0,1,2}
+L2_CS=${L2_CS:-0.01,0.1,1,10,100,10000}
+
+export PYTHONUNBUFFERED=1
+
+echo "========== Probe split units (sample vs config vs trajectory) =========="
+echo "Stages: $STAGES"
+echo "Folds:  $FOLDS"
+echo "Seeds:  $SEEDS"
+echo "L2 Cs:  $L2_CS"
+echo "Python: $(which python)"
+nproc
+echo "========================================================================="
+
+run_one () {
+  # $1 name  $2 hidden .pt  $3 generated_texts.json
+  python -u probe_split_units.py \
+    --hidden           "$2" \
+    --generated_texts  "$3" \
+    --name             "$1" \
+    --output_dir       outputs/probe_split_units \
+    --folds            "$FOLDS" \
+    --fold_seeds       "$SEEDS" \
+    --l2_cs            "$L2_CS"
+}
+
+for stage in ${STAGES//,/ }; do
+  echo ""
+  echo "===== Stage: $stage ====="
+  case "$stage" in
+    qwen)
+      run_one qwen36_gen \
+        outputs/qwen_probe_generation/generation_hidden_states.pt \
+        outputs/qwen_probe/generated_texts.json
+      ;;
+    deepseek)
+      run_one deepseek_gen \
+        outputs/deepseek_r1_qwen32b_probe_generation/generation_hidden_states.pt \
+        outputs/deepseek_r1_qwen32b_probe/generated_texts.json
+      ;;
+    *)
+      echo "Unknown stage: $stage"; exit 1
+      ;;
+  esac
+done
+
+echo ""
+echo "========== Summary =========="
+for d in outputs/probe_split_units/*/; do
+  echo "--- $d"
+  python - "$d/split_units_results.json" <<'PYEOF'
+import json, sys
+rows = json.load(open(sys.argv[1]))["rows"]
+print(f"{'pos':>4} {'layer':>5} {'n':>5} | {'sample D0..D3':>20} | {'config D0..D3':>20} | {'traj D0..D3':>20} | {'submitted (C=1)':>18}")
+for r in rows:
+    cells = [" ".join(f"{v:.3f}" for v in r[u]["per_disk_mean"])
+             for u in ["sample", "config", "traj"]]
+    sub = " ".join(f"{v:.3f}" for v in r.get("submitted_replicate", [float("nan")] * 4))
+    print(f"{r['position']:>4} {r['layer']:>5} {r['n_samples']:>5} | "
+          + " | ".join(f"{c:>20}" for c in cells) + f" | {sub:>18}")
+PYEOF
+done
+
+echo "Probe split units completed."

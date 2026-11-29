@@ -1,0 +1,140 @@
+#!/bin/bash
+
+#SBATCH --partition=rome
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --job-name=predl_gemma4_31b
+#SBATCH --ntasks=1
+#SBATCH --time=08:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/predownload_gemma4_31b_%A.out
+
+# Predownload Gemma 4 31B-IT for the non-Qwen LRM probing experiment
+# (reviewer question: "Are there probing results on non-Qwen-based LRMs
+#  (e.g., Gemma) that would support the claim as a general property of LRMs?")
+#
+# Model: google/gemma-4-31B-it — dense 31B, 60 layers, hidden 5376, 262k ctx,
+# official reasoning mode (chat template `enable_thinking`, default OFF — the
+# probing pipeline opts in via the new --enable_thinking flag in generate.py /
+# probe.py / probe_qwen_generation.py). Scale-matched to the paper's
+# Qwen3.6-27B / DS-R1-Distill-32B. ~62GB bf16 weights.
+#
+# Post-download validation block (CPU only, no GPU):
+#   - config sanity (layers / hidden / context)
+#   - meta-device structure check: probe.py's VLM path (model.model.language_model.layers)
+#   - our actual ToH prompt rendered with enable_thinking=True (patched generate.py path)
+#   - the 16-layer probe sweep for Stage 1
+#
+# Later stages (NOT submitted by this job):
+#   Stage 1: jobs/gemma4_probe.job — generation 81x32k (2x H100, TP=2) + evaluate + Position-A probe
+#   Stage 2: jobs/gemma4_probe_generation.job — Positions A/B/C at top-3 layers
+#
+# Access: OAuth token at ~/.cache/huggingface/token (account devinpereira,
+# license accepted 2026-10-29).
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+MODEL_ID=${MODEL_ID:-google/gemma-4-31B-it}
+TARGET_DIR=${TARGET_DIR:-/scratch-shared/dpereira/gemma-4-31b-it}
+SCRATCH_DIR=${SCRATCH_DIR:-/scratch-shared/dpereira}
+export MODEL_ID TARGET_DIR SCRATCH_DIR
+
+export HF_HOME=${HF_HOME:-$SCRATCH_DIR/hf_cache}
+export TRANSFORMERS_CACHE=${TRANSFORMERS_CACHE:-$SCRATCH_DIR/transformers}
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$SCRATCH_DIR/datasets}
+mkdir -p "$HF_HOME" "$TRANSFORMERS_CACHE" "$HF_DATASETS_CACHE"
+
+echo "========== Predownload Gemma 4 31B-IT =========="
+echo "MODEL_ID:         $MODEL_ID"
+echo "TARGET_DIR:        $TARGET_DIR"
+echo "Python:            $(which python)"
+python --version
+echo "==============================================="
+
+mkdir -p "$TARGET_DIR"
+
+python - <<'PY'
+import os
+from huggingface_hub import snapshot_download
+
+model_id = os.getenv("MODEL_ID", "google/gemma-4-31B-it")
+target_dir = os.getenv("TARGET_DIR", "/scratch-shared/dpereira/gemma-4-31b-it")
+
+print(f"Downloading {model_id} to {target_dir} ...")
+out = snapshot_download(
+    repo_id=model_id,
+    repo_type="model",
+    local_dir=target_dir,
+    resume_download=True,
+)
+print(f"snapshot_download returned: {out}")
+PY
+
+if [[ ! -f "$TARGET_DIR/config.json" ]]; then
+  echo "[ERROR] Missing $TARGET_DIR/config.json after download."
+  exit 1
+fi
+
+echo "Download complete. Sanity check:"
+ls -lh "$TARGET_DIR/config.json"
+for f in tokenizer.json tokenizer_config.json chat_template.jinja generation_config.json; do
+  if [[ -f "$TARGET_DIR/$f" ]]; then
+    echo "Found: $TARGET_DIR/$f"
+  fi
+done
+du -sh "$TARGET_DIR"
+
+# ── Validation block (CPU-only) ──────────────────────────────────────────────
+python - <<'PY'
+import json, sys
+from pathlib import Path
+
+target_dir = Path(__import__("os").getenv("TARGET_DIR", "/scratch-shared/dpereira/gemma-4-31b-it"))
+
+# 1. config sanity
+cfg = json.load(open(target_dir / "config.json"))
+tc = cfg.get("text_config", cfg)
+print(f"\n[config] arch={cfg.get('architectures')}  layers={tc.get('num_hidden_layers')}  "
+      f"hidden={tc.get('hidden_size')}  max_pos={tc.get('max_position_embeddings')}")
+
+# 2. meta-device structure check (probe.py's VLM path)
+import torch
+from transformers import AutoConfig, AutoModelForCausalLM
+hcfg = AutoConfig.from_pretrained(str(target_dir))
+with torch.device("meta"):
+    m = AutoModelForCausalLM.from_config(hcfg)
+lm = getattr(getattr(m, "model", None), "language_model", None)
+layers = getattr(lm, "layers", None)
+print(f"[structure] {type(m).__name__} -> model.language_model = {type(lm).__name__}, "
+      f".layers: {'OK' if layers is not None else 'MISSING'} (n={len(layers) if layers is not None else 0})")
+assert layers is not None, "probe.py VLM path would fail"
+n_layers = len(layers)
+
+sel = sorted(set([1] + [l for l in range(4, n_layers + 1, 4)]))
+print(f"[layers] probe sweep for Stage 1 ({len(sel)} layers): {sel}")
+
+# 3. our actual ToH prompt rendered with reasoning mode ON via the PATCHED pipeline
+sys.path.insert(0, ".")
+from transformers import AutoTokenizer
+from generate import build_prompts, enumerate_states
+
+tok = AutoTokenizer.from_pretrained(str(target_dir))
+states = enumerate_states(4)
+p_on, _ = build_prompts(tok, states[:2], 4, enable_thinking=True)
+p_off, _ = build_prompts(tok, states[:2], 4, enable_thinking=False)
+n_on = len(tok(p_on[0], add_special_tokens=False)["input_ids"])
+n_off = len(tok(p_off[0], add_special_tokens=False)["input_ids"])
+print(f"\n[template] thinking ON : <|think|>={'<|think|>' in p_on[0]}  ends={p_on[0][-24:]!r}  tokens={n_on}")
+print(f"[template] thinking OFF: ends={p_off[0][-24:]!r}  tokens={n_off}")
+assert "<|think|>" in p_on[0] and p_on[0].endswith("<|turn>model\n"), "reasoning-mode render broken"
+print("[template] reasoning-mode render verified (Gemma 4 canonical, enable_thinking=True)")
+PY
+
+echo "Gemma 4 31B-IT predownload + validation finished successfully."

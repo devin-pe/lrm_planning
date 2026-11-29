@@ -1,0 +1,74 @@
+#!/bin/bash
+#SBATCH --partition=rome
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --job-name=fail_analysis
+#SBATCH --ntasks=1
+#SBATCH --time=04:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/fail_analysis_%A.out
+
+# Qualitative breakdown of DeepSeek's failures + state-at-commitment analysis
+# (reviewer ThrX, question 3). CPU-only post-hoc analysis on SAVED artifacts
+# of the paper's unsteered probe-generation runs; no model weights are loaded.
+#
+# Inputs (all already on disk):
+#   outputs/deepseek_r1_qwen32b_probe/{generated_texts.json,validation_results.json}
+#   outputs/deepseek_r1_qwen32b_probe_generation/generation_hidden_states.pt
+#   outputs/qwen_probe/{generated_texts.json,validation_results.json}
+#   outputs/qwen_probe_generation/generation_hidden_states.pt
+#
+# Override at submission time, e.g.:
+#   sbatch --export=ALL,EPOCHS=2000 jobs/failure_analysis.job
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+EPOCHS=${EPOCHS:-2000}
+LR=${LR:-1e-3}
+FOLDS=${FOLDS:-5}
+SEEDS=${SEEDS:-0,1,2}
+DS_LAYERS=${DS_LAYERS:-}          # default: all layers in the hidden file (8,32,44)
+QW_LAYERS=${QW_LAYERS:-}           # default: all layers in the hidden file (28,32,40)
+
+export PYTHONUNBUFFERED=1
+
+echo "========== Failure analysis (DeepSeek breakdown + state at B) =========="
+echo "EPOCHS=$EPOCHS  LR=$LR  FOLDS=$FOLDS  SEEDS=$SEEDS"
+echo "Python: $(which python)"
+nproc
+echo "======================================================================="
+
+run () {  # $1=name  $2=texts  $3=validation  $4=hidden  $5=layers
+  local extra=()
+  if [ -n "$5" ]; then extra=(--layers "$5"); fi
+  python -u deepseek_failure_analysis.py \
+    --name "$1" \
+    --texts "$2" \
+    --validation "$3" \
+    --hidden "$4" \
+    --epochs "$EPOCHS" --lr "$LR" \
+    --folds "$FOLDS" --seeds "$SEEDS" \
+    "${extra[@]}"
+}
+
+run deepseek32b \
+  outputs/deepseek_r1_qwen32b_probe/generated_texts.json \
+  outputs/deepseek_r1_qwen32b_probe/validation_results.json \
+  outputs/deepseek_r1_qwen32b_probe_generation/generation_hidden_states.pt \
+  "$DS_LAYERS"
+
+run qwen36 \
+  outputs/qwen_probe/generated_texts.json \
+  outputs/qwen_probe/validation_results.json \
+  outputs/qwen_probe_generation/generation_hidden_states.pt \
+  "$QW_LAYERS"
+
+echo ""
+echo "Failure analysis completed."

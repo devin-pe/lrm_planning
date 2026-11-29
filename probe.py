@@ -41,6 +41,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=["float16", "bfloat16", "float32"])
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--enable_thinking", action="store_true",
+                        help="Render prompts with enable_thinking=True (Gemma 4 reasoning "
+                             "mode; default OFF). Must match the generate.py invocation "
+                             "whose texts are probed. No effect on templates without the flag.")
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--layers", type=str, default=None,
                         help="Comma-separated 1-indexed layer ids to probe "
@@ -85,7 +89,8 @@ def state_to_label(state: State) -> str:
     return "".join(str(x) for x in state)
 
 
-def build_prompts(tokenizer: AutoTokenizer, states: Sequence[State], n_disks: int) -> Tuple[List[str], List[List[int]]]:
+def build_prompts(tokenizer: AutoTokenizer, states: Sequence[State], n_disks: int,
+                  enable_thinking: bool = False) -> Tuple[List[str], List[List[int]]]:
     prompts: List[str] = []
     goal_pegs = [[], [], list(range(n_disks, 0, -1))]
 
@@ -98,10 +103,12 @@ def build_prompts(tokenizer: AutoTokenizer, states: Sequence[State], n_disks: in
             initial_state_override=pegs,
             goal_state_override=goal_pegs,
         )
+        template_kwargs = {"enable_thinking": True} if enable_thinking else {}
         prompt = tokenizer.apply_chat_template(
             [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
             tokenize=False,
             add_generation_prompt=True,
+            **template_kwargs,
         )
         prompts.append(prompt)
 
@@ -478,7 +485,8 @@ def main() -> None:
     model.eval()
 
     print("[INFO] Building prompts")
-    prompts, goal_pegs = build_prompts(tokenizer, states, args.n_disks)
+    prompts, goal_pegs = build_prompts(tokenizer, states, args.n_disks,
+                                       enable_thinking=args.enable_thinking)
 
     n_layers_total = int(lm_cfg.num_hidden_layers)
     hidden_size = int(lm_cfg.hidden_size)

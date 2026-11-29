@@ -1,0 +1,110 @@
+#!/bin/bash
+
+#SBATCH --partition=gpu_a100
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=8
+#SBATCH --job-name=probe_cv_gemma
+#SBATCH --ntasks=1
+#SBATCH --time=01:30:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/probe_cv_gemma_%A.out
+
+# Cross-validation + diagnostics for the Gemma-4-31B-IT probe artifacts
+# (third model added in the revision; mirrors the Qwen/DeepSeek runs).
+#
+# Override: sbatch --export=ALL,FOLDS=10,SEEDS=0,1,2 jobs/probe_cv_gemma.job
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+module load CUDA/12.8.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+FOLDS=${FOLDS:-5}
+SEEDS=${SEEDS:-0,1,2}
+EPOCHS=${EPOCHS:-2000}
+EPOCHS_LONG=${EPOCHS_LONG:-6000}
+RESTARTS=${RESTARTS:-10}
+
+export PYTHONUNBUFFERED=1
+
+echo "========== Gemma probe CV =========="
+echo "Folds/seeds: $FOLDS / $SEEDS"
+echo "Epochs:      $EPOCHS (long: $EPOCHS_LONG)"
+echo "Restarts:    $RESTARTS"
+echo "====================================="
+
+run_cv () {
+  python -u probe_cv.py \
+    --folds     "$FOLDS" \
+    --cv_seeds  "$SEEDS" \
+    --epochs    "$EPOCHS" \
+    --lr        1e-3 \
+    --device    cuda \
+    --per_disk_cv \
+    "$@"
+}
+
+# ── Position A (final prompt token), all 16 probed layers, 81 states ──────────
+echo "===== Stage: gemma_pos_a ====="
+run_cv --mode lrm_pos_a \
+  --hidden outputs/gemma4_31b_probe/hidden_states.pt \
+  --name gemma4_31b_posA
+
+# ── Generation positions A/B/C (layers 24, 60, 32) ────────────────────────────
+echo "===== Stage: gemma_generation ====="
+run_cv --mode generation --positions A,B,C \
+  --hidden outputs/gemma4_31b_probe_generation/generation_hidden_states.pt \
+  --name gemma4_31b_gen
+
+# ── Diagnostics at best layer (24): seed sweep, shuffled-label control, ───────
+#    fold restarts, train-size curve
+echo "===== Stage: gemma_diagnostics ====="
+mkdir -p outputs/probe_cv/diagnostics
+python -u probe_cv_diagnostics.py \
+  --hidden     outputs/gemma4_31b_probe/hidden_states.pt \
+  --layer      24 \
+  --output     outputs/probe_cv/diagnostics/gemma4_31b_posA_L24.json \
+  --epochs     "$EPOCHS" \
+  --epochs_long "$EPOCHS_LONG" \
+  --restarts   "$RESTARTS"
+
+# ── Summary ────────────────────────────────────────────────────────────────────
+echo ""
+echo "========== Summary: Gemma CV =========="
+python - <<'PYEOF'
+import json
+from pathlib import Path
+
+for sub in ["gemma4_31b_posA", "gemma4_31b_gen"]:
+    p = Path("outputs/probe_cv") / sub / "cv_results.json"
+    if not p.exists():
+        continue
+    print(f"--- {sub}")
+    d = json.load(open(p))
+    print(f"{'key':>10} | {'n':>3} | {'insample rho':>11} | {'heldout rho':>16} | {'heldout NS':>16} | per-disk CV")
+    for r in d["rows"]:
+        h, full = r["cv"]["heldout"], r.get("full") or {}
+        disks = r.get("per_disk_cv")
+        ds = f"{min(disks):.2f}-{max(disks):.2f}" if disks else "  -  "
+        print(f"{str(r['key']):>10} | {r['cv']['n_states']:3d} | {full.get('spearman', float('nan')):11.3f} | "
+              f"{h['spearman_heldout']['mean']:.3f} ± {h['spearman_heldout']['std']:.3f} | "
+              f"{h['ns_acc_heldout']['mean']:.3f} ± {h['ns_acc_heldout']['std']:.3f} | {ds}")
+
+diag = Path("outputs/probe_cv/diagnostics/gemma4_31b_posA_L24.json")
+if diag.exists():
+    d = json.load(open(diag))
+    print(f"--- diagnostics L{d['layer']}")
+    d1 = d["D1_full_seed_sweep"]
+    print(f"D1 full-probe seed sweep: rho {d1['mean']:.3f} ± {d1['std']:.3f} (min {d1['min']:.3f}, max {d1['max']:.3f})")
+    d3 = d["D3_shuffled_control"]
+    print(f"D3 shuffled-label control: rho {d3['mean']:.3f} (max {d3['max']:.3f})")
+    d4 = d["D4_train_size"]
+    print("D4 train-size:", ", ".join(f"n={r['n_train']} heldout {r['rho_heldout_pairs']:.3f}" for r in d4))
+PYEOF
+
+echo "Gemma probe CV completed."

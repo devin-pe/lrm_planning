@@ -1,0 +1,98 @@
+#!/bin/bash
+
+#SBATCH --partition=gpu_h100
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=120G
+#SBATCH --job-name=gemma4_31b_gen_probe
+#SBATCH --ntasks=1
+#SBATCH --time=12:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/gemma4_gen_probe_%A.out
+
+# Stage 2 for the non-Qwen LRM probing experiment (reviewer question):
+#   "Are there probing results on non-Qwen-based LRMs (e.g., Gemma)?"
+#
+# probe_qwen_generation.py at Gemma 4 31B-IT's top-3 layers by Position-A
+# Spearman (24/60/32 -> 0.9352/0.9348/0.9344; job 28751409), on the Stage-1
+# generated texts (free-form decoding — see jobs/gemma4_probe.job for why the
+# guided regex is disabled for Gemma 4). --enable_thinking so the rendered
+# prompt matches the texts being probed.
+#
+# -> Positions A/B/C through generation: does a non-Qwen LRM show the same
+#    commitment-point degradation?
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+module load CUDA/12.8.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+MODEL_NAME=${MODEL_NAME:-/scratch-shared/dpereira/gemma-4-31b-it}
+N_DISKS=${N_DISKS:-4}
+GENERATED_TEXTS=${GENERATED_TEXTS:-outputs/gemma4_31b_probe/generated_texts.json}
+LAYERS=${LAYERS:-24,60,32}
+OUTPUT_DIR=${OUTPUT_DIR:-outputs/gemma4_31b_probe_generation}
+DEVICE=${DEVICE:-cuda}
+DTYPE=${DTYPE:-bfloat16}
+EPOCHS=${EPOCHS:-2000}
+LR=${LR:-1e-3}
+SEED=${SEED:-42}
+
+export PYTHONUNBUFFERED=1
+
+SCRATCH_DIR=${SCRATCH_DIR:-/scratch-shared/dpereira}
+mkdir -p "$SCRATCH_DIR"
+export HF_HOME=${HF_HOME:-$SCRATCH_DIR/hf_cache}
+export TRANSFORMERS_CACHE=${TRANSFORMERS_CACHE:-$SCRATCH_DIR/transformers}
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$SCRATCH_DIR/datasets}
+export TORCH_HOME=${TORCH_HOME:-$SCRATCH_DIR/torch_cache}
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$SCRATCH_DIR/triton_cache}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$SCRATCH_DIR/cache}
+mkdir -p "$HF_HOME" "$TRANSFORMERS_CACHE" "$HF_DATASETS_CACHE" \
+         "$TORCH_HOME" "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME"
+
+echo "========== Gemma 4 31B-IT — Stage 2: through-generation probe =========="
+echo "MODEL_NAME:       $MODEL_NAME"
+echo "GENERATED_TEXTS:  $GENERATED_TEXTS"
+echo "LAYERS:           $LAYERS"
+echo "OUTPUT_DIR:       $OUTPUT_DIR"
+echo "Python:           $(which python)"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
+echo "======================================================================="
+
+mkdir -p "$OUTPUT_DIR" work
+
+python -u probe_qwen_generation.py \
+  --model_name       "$MODEL_NAME"       \
+  --n_disks          "$N_DISKS"          \
+  --generated_texts  "$GENERATED_TEXTS"  \
+  --layers           "$LAYERS"           \
+  --output_dir       "$OUTPUT_DIR"       \
+  --device           "$DEVICE"           \
+  --dtype            "$DTYPE"            \
+  --epochs           "$EPOCHS"           \
+  --lr               "$LR"               \
+  --seed             "$SEED"             \
+  --enable_thinking
+
+echo ""
+echo "========== Stage 2 summary =========="
+python - "$OUTPUT_DIR" <<'PYEOF'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+rows = json.load(open(d / "probe_generation_summary.json"))["table_rows"]
+print(f"{'pos':>10} {'layer':>5} {'Spearman':>9} {'NS/AdjAcc':>9}  D0    D1    D2    D3    n")
+for r in rows:
+    disks = " ".join(f"{v:4.2f}" if v == v else "  - " for v in (r.get("disk_accs") or []))
+    print(f"{r['pos']:>10} {r['layer']:>5} {r['spearman']:9.3f} {r['adj_acc']:9.3f}  {disks}  n={r['n']}"
+          if r.get("spearman") is not None else
+          f"{r['pos']:>10} {r['layer']:>5} {'-':>9} {'-':>9}  {disks}  n={r['n']}")
+PYEOF
+
+echo "Gemma 4 Stage 2 completed."

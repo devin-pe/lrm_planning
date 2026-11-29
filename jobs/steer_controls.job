@@ -1,0 +1,260 @@
+#!/bin/bash
+
+#SBATCH --partition=gpu_h100
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=200G
+#SBATCH --job-name=steer_controls
+#SBATCH --ntasks=1
+#SBATCH --time=24:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/steer_controls_%A.out
+
+# Controls for the steering experiment (reviewer question):
+# "Were matched unsteered retries or interventions on initially successful
+#  cases evaluated? If so, what were the results?"
+#
+# As submitted, no: steering ran ONLY on the initially-failed problems
+# (48/81 Qwen, 72/81 DS), with no unsteered-retry arm and no intervention on
+# the initially-successful ones (the --run_baseline condition exists in
+# steer_qwen.py but was not included in the saved runs).
+#
+# Stages (submit separately where noted):
+#   qwen_success     : always-steer sweep (alphas 0.5,1,2,5,10,20) on the 33
+#                     INITIALLY-SOLVED problems only (--solved_only), same
+#                     params as the submitted failed-only sweep (L28, 32k
+#                     tokens, seed 42, greedy): does the injection preserve
+#                     initially-successful cases?  ~15 GPU-h (33/48 of the
+#                     measured ~22 GPU-h submitted sweep).  Default stage.
+#   qwen_controls    : matched greedy unsteered baseline on ALL 81 problems
+#                     (paired retry arm + does greedy alone preserve the 33
+#                     initially-solved?) + always-steer alpha=2 on ALL 81
+#                     (harm/specificity on the 33 successes + gain on the 48
+#                     failures), same prompts/layer/budget/seed as the
+#                     submitted sweep.  Measured per-condition cost in the
+#                     submitted runs: ~2.5-5 GPU-h per condition on 48 problems
+#                     => ~9-10 GPU-h for both conditions on 81, single H100.
+#   deepseek_retry   : baseline-only greedy unsteered regen of the 72 failed
+#                     problems (ALPHAS="" => no steering conditions).
+#                     ~16.5 GPU-h at 32k (measured).  Submit on its own.
+#   deepseek_success : always-steer alpha=1 on ALL 81 DS problems
+#                     (interventions on the 9 initially-solved + the 72
+#                     failed).  ~18-19 GPU-h at 32k.  Submit on its own.
+#
+# Total across qwen_controls + the two deepseek stages: ~45 GPU-hours on
+# single H100s (~2x the cost of the entire submitted Qwen alpha-sweep);
+# qwen_success alone adds ~15 GPU-hours - budget accordingly.
+#
+# Usage:
+#   sbatch jobs/steer_controls.job                                  # qwen_success
+#   sbatch --export=ALL,STAGES=qwen_controls    jobs/steer_controls.job
+#   sbatch --export=ALL,STAGES=deepseek_retry    jobs/steer_controls.job
+#   sbatch --export=ALL,STAGES=deepseek_success  jobs/steer_controls.job
+#   sbatch --export=ALL,STAGES=qwen_controls,deepseek_retry,deepseek_success \
+#          --time=48:00:00 jobs/steer_controls.job   # all three, if allowed
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+module load CUDA/12.8.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+STAGES=${STAGES:-qwen_success}
+
+export PYTHONUNBUFFERED=1
+
+SCRATCH_DIR=${SCRATCH_DIR:-/scratch-shared/dpereira}
+mkdir -p "$SCRATCH_DIR"
+export HF_HOME=${HF_HOME:-$SCRATCH_DIR/hf_cache}
+export TRANSFORMERS_CACHE=${TRANSFORMERS_CACHE:-$SCRATCH_DIR/transformers}
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$SCRATCH_DIR/datasets}
+export TORCH_HOME=${TORCH_HOME:-$SCRATCH_DIR/torch_cache}
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$SCRATCH_DIR/triton_cache}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$SCRATCH_DIR/cache}
+mkdir -p "$HF_HOME" "$TRANSFORMERS_CACHE" "$HF_DATASETS_CACHE" \
+         "$TORCH_HOME" "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME"
+
+echo "========== Steering controls (retry arm + successes) =========="
+echo "Stages: $STAGES"
+echo "Python: $(which python)"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
+echo "==============================================================="
+
+mkdir -p work
+
+run_steering () {
+  # $1 MODEL_NAME  $2 HIDDEN_STATES  $3 PROBE_DIR  $4 EVAL_RESULTS
+  # $5 LAYER  $6 ALPHAS  $7 RUN_BASELINE(0/1)  $8 FAILED_ONLY(0/1)
+  # $9 ALWAYS_STEER(0/1)  $10 MAX_NEW_TOKENS  $11 BATCH_SIZE  $12 OUTPUT_DIR
+  # $13 SOLVED_ONLY(0/1)  [optional, default 0]
+  local MODEL_NAME="$1" HIDDEN_STATES="$2" PROBE_DIR="$3" EVAL_RESULTS="$4"
+  local LAYER="$5" ALPHAS="$6" RUN_BASELINE="$7" FAILED_ONLY="$8"
+  local ALWAYS_STEER="$9" MAX_NEW_TOKENS="${10}" BATCH_SIZE="${11}"
+  local OUTPUT_DIR="${12}" SOLVED_ONLY="${13:-0}"
+
+  mkdir -p "$OUTPUT_DIR"
+  echo ""
+  echo "===== $OUTPUT_DIR (layer=$LAYER alphas='$ALPHAS' "
+  echo "       baseline=$RUN_BASELINE failed_only=$FAILED_ONLY "
+  echo "       always=$ALWAYS_STEER budget=$MAX_NEW_TOKENS) ====="
+
+  local CMD=(python -u steer_qwen.py
+    --model_name       "$MODEL_NAME"
+    --hidden_states    "$HIDDEN_STATES"
+    --n_disks          4
+    --layer            "$LAYER"
+    --alphas           "$ALPHAS"
+    --output_dir       "$OUTPUT_DIR"
+    --device           cuda
+    --dtype            bfloat16
+    --max_new_tokens   "$MAX_NEW_TOKENS"
+    --n_problems       81
+    --seed             42
+    --probe_dir        "$PROBE_DIR"
+    --decode_every     1
+    --batch_size       "$BATCH_SIZE"
+    --eval_results     "$EVAL_RESULTS"
+  )
+  [[ "$RUN_BASELINE"  == "1" ]] && CMD+=(--run_baseline)
+  [[ "$FAILED_ONLY"   == "1" ]] && CMD+=(--failed_only)
+  [[ "$SOLVED_ONLY"   == "1" ]] && CMD+=(--solved_only)
+  [[ "$ALWAYS_STEER"  == "1" ]] && CMD+=(--always_steer)
+  "${CMD[@]}"
+}
+
+# Paired per-problem analysis: baseline vs steered, split by the model's
+# INITIAL outcome (solved vs failed in EVAL_RESULTS). Answers the reviewer
+# directly: retry-arm gain on the initially-failed problems, and
+# preserved/lost on the initially-successful ones.
+summarize_controls () {
+  # $1 EVAL_RESULTS  $2 OUTPUT_DIR  $3 STEERED_LABEL (e.g. directional_2.0_L28)
+  python - "$1" "$2" "$3" <<'PYEOF'
+import json, ast, sys
+from pathlib import Path
+eval_path, out_dir, steered_label = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+recs = json.load(open(eval_path))
+recs = recs["records"] if isinstance(recs, dict) and "records" in recs else recs
+def st(r):
+    s = r.get("state") or r.get("state_tuple")
+    return tuple(ast.literal_eval(s)) if isinstance(s, str) else tuple(int(x) for x in s)
+init_solved = {st(r) for r in recs
+               if r.get("category") in ("CORRECT_OPTIMAL", "CORRECT_SUBOPTIMAL")}
+def load(label):
+    p = out_dir / f"perproblem_{label.replace('/', '_')}.json"
+    if not p.exists():
+        return None
+    per = json.load(open(p))
+    return {st(r): r.get("category") for r in per}
+CORRECT = {"CORRECT_OPTIMAL", "CORRECT_SUBOPTIMAL"}
+def report(name, cats):
+    if cats is None:
+        print(f"  [!] {name}: per-problem file missing"); return
+    solved = {s for s, c in cats.items() if c in CORRECT}
+    opt = {s for s, c in cats.items() if c == "CORRECT_OPTIMAL"}
+    failed_init = {s for s in cats} - init_solved
+    solved_init = {s for s in cats} & init_solved
+    print(f"  {name}: n={len(cats)}  solved={len(solved)}  optimal={len(opt)}")
+    if failed_init:
+        gained = len(solved & failed_init)
+        print(f"    initially-failed ({len(failed_init)}): "
+              f"retry-arm/steered solves {gained} "
+              f"({100 * gained / len(failed_init):.0f}%)")
+    if solved_init:
+        kept = len(solved & solved_init)
+        print(f"    initially-solved ({len(solved_init)}): "
+              f"preserved {kept}/{len(solved_init)} "
+              f"({'all' if kept == len(solved_init) else 'SOME LOST'})")
+base = load("baseline")
+if base is not None:
+    report("unsteered baseline (matched retry arm)", base)
+steered = load(steered_label)
+if steered is not None:
+    report(f"steered {steered_label}", steered)
+    if base is not None:
+        both = {s for s in base}
+        gained = sum(1 for s in both
+                     if s not in init_solved and steered.get(s) in CORRECT
+                     and base.get(s) not in CORRECT)
+        lost = sum(1 for s in both
+                    if s in init_solved and steered.get(s) not in CORRECT
+                    and base.get(s) in CORRECT)
+        print(f"    net of retry arm: injection gains {gained} on "
+              f"initially-failed; loses {lost} on initially-solved")
+PYEOF
+}
+
+for stage in ${STAGES//,/ }; do
+  echo ""
+  echo "########## Stage: $stage ##########"
+  case "$stage" in
+    qwen_success)
+      # ALWAYS-STEER sweep on the 33 INITIALLY-SOLVED problems (--solved_only),
+      # same params as the submitted failed-only sweep (L28, alphas 0.5-20,
+      # 32k tokens, seed 42, greedy). Preserved vs. corrupted is reported by
+      # summarize_controls below. ~15 GPU-h.
+      run_steering \
+        /scratch-shared/dpereira/qwen3.6-27b \
+        outputs/qwen_probe/hidden_states.pt \
+        outputs/qwen_probe \
+        outputs/qwen_probe/evaluate_qwen_results.json \
+        28 0.5,1,2,5,10,20 0 0 1 32000 8 \
+        outputs/qwen_steering_always_success 1
+      summarize_controls \
+        outputs/qwen_probe/evaluate_qwen_results.json \
+        outputs/qwen_steering_always_success \
+        directional_2.0_L28
+      ;;
+    qwen_controls)
+      run_steering \
+        /scratch-shared/dpereira/qwen3.6-27b \
+        outputs/qwen_probe/hidden_states.pt \
+        outputs/qwen_probe \
+        outputs/qwen_probe/evaluate_qwen_results.json \
+        28 2 1 0 1 32000 8 \
+        outputs/qwen_steering_always_controls
+      summarize_controls \
+        outputs/qwen_probe/evaluate_qwen_results.json \
+        outputs/qwen_steering_always_controls \
+        directional_2.0_L28
+      ;;
+    deepseek_retry)
+      # Unsteered greedy regen of ONLY the 72 initially-failed problems
+      # (baseline arm; ALPHAS="" => no steering conditions).
+      run_steering \
+        /scratch-shared/dpereira/deepseek-r1-qwen32b \
+        outputs/deepseek_r1_qwen32b_probe/hidden_states.pt \
+        outputs/deepseek_r1_qwen32b_probe \
+        outputs/deepseek_r1_qwen32b_probe/validation_results.json \
+        44 "" 1 1 1 32000 4 \
+        outputs/deepseek_r1_qwen32b_steering_always_retry
+      summarize_controls \
+        outputs/deepseek_r1_qwen32b_probe/validation_results.json \
+        outputs/deepseek_r1_qwen32b_steering_always_retry \
+        none
+      ;;
+    deepseek_success)
+      # Steering on ALL 81 problems, including the 9 initially-solved.
+      run_steering \
+        /scratch-shared/dpereira/deepseek-r1-qwen32b \
+        outputs/deepseek_r1_qwen32b_probe/hidden_states.pt \
+        outputs/deepseek_r1_qwen32b_probe \
+        outputs/deepseek_r1_qwen32b_probe/validation_results.json \
+        44 1 0 0 1 32000 4 \
+        outputs/deepseek_r1_qwen32b_steering_always_success
+      summarize_controls \
+        outputs/deepseek_r1_qwen32b_probe/validation_results.json \
+        outputs/deepseek_r1_qwen32b_steering_always_success \
+        directional_1.0_L44
+      ;;
+    *)
+      echo "Unknown stage: $stage"; exit 1
+      ;;
+  esac
+done
+
+echo ""
+echo "Steering controls completed."

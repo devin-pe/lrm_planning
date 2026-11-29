@@ -1,0 +1,49 @@
+#!/bin/bash
+
+#SBATCH --partition=gpu_a100
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=8
+#SBATCH --job-name=probe_cv_diag
+#SBATCH --ntasks=1
+#SBATCH --time=02:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/probe_cv_diag_%A.out
+
+# Diagnostics for the held-out CV gap of the distance-matching probe
+# (seed sensitivity / restarts / shuffled-label control / train-size curve).
+# Override: sbatch --export=ALL,LAYER=28 jobs/probe_cv_diag.job
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+module load CUDA/12.8.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+LAYER=${LAYER:-32}
+EPOCHS=${EPOCHS:-2000}
+EPOCHS_LONG=${EPOCHS_LONG:-6000}
+RESTARTS=${RESTARTS:-10}
+
+export PYTHONUNBUFFERED=1
+
+echo "========== Probe CV diagnostics =========="
+echo "Layer:        $LAYER"
+echo "Epochs:       $EPOCHS (long: $EPOCHS_LONG)"
+echo "Restarts:     $RESTARTS"
+echo "=========================================="
+
+mkdir -p outputs/probe_cv/diagnostics
+
+python -u probe_cv_diagnostics.py \
+  --hidden     outputs/qwen_probe/hidden_states.pt \
+  --layer      "$LAYER" \
+  --output     outputs/probe_cv/diagnostics/qwen36_posA_L${LAYER}.json \
+  --epochs     "$EPOCHS" \
+  --epochs_long "$EPOCHS_LONG" \
+  --restarts   "$RESTARTS"
+
+echo "Probe CV diagnostics completed."

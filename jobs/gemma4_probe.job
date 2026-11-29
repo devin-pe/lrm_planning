@@ -1,0 +1,167 @@
+#!/bin/bash
+
+#SBATCH --partition=gpu_h100
+#SBATCH --gres=gpu:2
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=200G
+#SBATCH --job-name=gemma4_31b_probe
+#SBATCH --ntasks=1
+#SBATCH --time=24:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/gemma4_probe_%A.out
+
+# Stage 1 for the non-Qwen LRM probing experiment (reviewer question):
+#   "Are there probing results on non-Qwen-based LRMs (e.g., Gemma)?"
+#
+# Model: google/gemma-4-31B-it (downloaded by jobs/predownload_gemma4_31b.job),
+#   dense 31B, 60 layers, hidden 5376, official reasoning mode
+#   (enable_thinking=True — validated in the predownload job).
+#
+# Steps:
+#   1. generate.py   — 81 fixed-goal problems, 32k-token budget, IDENTICAL
+#                     sampling to the paper baselines (T=1.0, top_p 0.95,
+#                     top_k 20, presence 1.5, seed 42), reasoning mode ON,
+#                     2x H100 with tensor parallelism.
+#                     NOTE: --disable_guided_regex — the vLLM guided-regex FSM
+#                     masks Gemma 4's channel-switch tokens (<|channel>/<channel|>,
+#                     single vocab ids), trapping every trace in the thought
+#                     channel to the 32k cap (smoke test job 28750970, variants A/C
+#                     vs B: with the regex -> finish_reason=length, mangled; without ->
+#                     finish_reason=stop at ~3.3k tokens with an optimal moves list).
+#                     Protocol deviation vs Qwen/DS runs: the moves-format guard is
+#                     OFF; invalid/empty move lists are caught by evaluate_model.py
+#                     instead (stated in the reviewer response).
+#                     -> baseline solve-rate + outputs/gemma4_31b_probe/generated_texts.json
+#   2. evaluate_model.py -> evaluate_results.json (category counts per problem)
+#   3. probe.py      — Position-A distance-probe sweep over the 16 layers
+#                     (1 + every 4th of 60), same protocol as the paper.
+#                     -> hidden_states.pt + probe_summary.json
+#
+# Stage 2 (separate, after this): jobs/gemma4_probe_generation.job —
+#   probe_qwen_generation.py at the top-3 layers by Position-A Spearman.
+#
+# Override at submission time, e.g.:
+#   sbatch --export=ALL,MAX_TOKENS=16000 jobs/gemma4_probe.job
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+module load CUDA/12.8.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+MODEL_NAME=${MODEL_NAME:-/scratch-shared/dpereira/gemma-4-31b-it}
+N_DISKS=${N_DISKS:-4}
+OUTPUT_DIR=${OUTPUT_DIR:-outputs/gemma4_31b_probe}
+DTYPE=${DTYPE:-bfloat16}
+SEED=${SEED:-42}
+TP=${TP:-2}
+# Generation settings — identical to the paper baselines (qwen_probe.job).
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}
+MAX_TOKENS=${MAX_TOKENS:-32000}
+TEMPERATURE=${TEMPERATURE:-1.0}
+TOP_P=${TOP_P:-0.95}
+TOP_K=${TOP_K:-20}
+MIN_P=${MIN_P:-0.0}
+PRESENCE_PENALTY=${PRESENCE_PENALTY:-1.5}
+# Probe settings (probe.py)
+EPOCHS=${EPOCHS:-2000}
+LR=${LR:-1e-3}
+BATCH_SIZE=${BATCH_SIZE:-4}
+
+export PYTHONUNBUFFERED=1
+
+SCRATCH_DIR=${SCRATCH_DIR:-/scratch-shared/dpereira}
+mkdir -p "$SCRATCH_DIR"
+export HF_HOME=${HF_HOME:-$SCRATCH_DIR/hf_cache}
+export TRANSFORMERS_CACHE=${TRANSFORMERS_CACHE:-$SCRATCH_DIR/transformers}
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$SCRATCH_DIR/datasets}
+export TORCH_HOME=${TORCH_HOME:-$SCRATCH_DIR/torch_cache}
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$SCRATCH_DIR/triton_cache}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$SCRATCH_DIR/cache}
+mkdir -p "$HF_HOME" "$TRANSFORMERS_CACHE" "$HF_DATASETS_CACHE" \
+         "$TORCH_HOME" "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME"
+
+echo "========== Gemma 4 31B-IT — Stage 1: generate + evaluate + Position-A probe =========="
+echo "MODEL_NAME:        $MODEL_NAME"
+echo "OUTPUT_DIR:        $OUTPUT_DIR"
+echo "TP:                $TP"
+echo "MAX_TOKENS:         $MAX_TOKENS"
+echo "TEMPERATURE:       $TEMPERATURE  TOP_P=$TOP_P  TOP_K=$TOP_K  MIN_P=$MIN_P"
+echo "PRESENCE_PENALTY:  $PRESENCE_PENALTY"
+echo "SEED:              $SEED"
+echo "enable_thinking:   True (Gemma 4 reasoning mode)"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
+echo "===================================================================================="
+
+mkdir -p "$OUTPUT_DIR"
+mkdir -p work
+
+# ── Step 1: generate (vLLM, TP=2, reasoning mode) ────────────────────────────
+echo "[Step 1] Generating 81 x 32k with reasoning mode..."
+python -u generate.py \
+  --model              "$MODEL_NAME"       \
+  --tokenizer          "$MODEL_NAME"       \
+  --n_disks            "$N_DISKS"           \
+  --output_dir         "$OUTPUT_DIR"       \
+  --dtype              "$DTYPE"            \
+  --max_model_len      "$MAX_MODEL_LEN"    \
+  --max_tokens         "$MAX_TOKENS"       \
+  --temperature        "$TEMPERATURE"      \
+  --top_p              "$TOP_P"            \
+  --top_k              "$TOP_K"            \
+  --min_p              "$MIN_P"            \
+  --presence_penalty   "$PRESENCE_PENALTY" \
+  --seed               "$SEED"             \
+  --tensor_parallel_size "$TP"             \
+  --enable_thinking                          \
+  --disable_guided_regex
+
+# ── Step 2: evaluate / classify ──────────────────────────────────────────────
+echo "[Step 2] Classifying generations..."
+python -u evaluate_model.py \
+  --generated_texts    "$OUTPUT_DIR/generated_texts.json" \
+  --output_dir         "$OUTPUT_DIR" \
+  --n_disks            "$N_DISKS"    \
+  --seed               "$SEED"
+
+# ── Step 3: Position-A probe sweep (single GPU is enough for 31B bf16) ─────────
+echo "[Step 3] Probing Position A across 16 layers..."
+CUDA_VISIBLE_DEVICES=0 python -u probe.py \
+  --model_name  "$MODEL_NAME"  \
+  --n_disks     "$N_DISKS"     \
+  --output_dir  "$OUTPUT_DIR"  \
+  --device      cuda           \
+  --dtype       "$DTYPE"       \
+  --epochs      "$EPOCHS"      \
+  --lr          "$LR"           \
+  --seed        "$SEED"        \
+  --batch_size  "$BATCH_SIZE"  \
+  --enable_thinking
+
+echo ""
+echo "========== Stage 1 summary =========="
+python - "$OUTPUT_DIR" <<'PYEOF'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+ev = json.load(open(d / "evaluate_results.json"))
+print("Baseline categories:", ev["category_counts"])
+ncorrect = ev["category_counts"].get("CORRECT_OPTIMAL", 0) + ev["category_counts"].get("CORRECT_SUBOPTIMAL", 0)
+print(f"Baseline solve-rate: {ncorrect}/81")
+try:
+    ps = json.load(open(d / "probe_summary.json"))
+    rows = ps.get("rows") or ps.get("table_rows") or []
+    if rows:
+        best = max((r for r in rows if isinstance(r.get("spearman"), float)), key=lambda r: r["spearman"], default=None)
+        if best:
+            print(f"Position-A distance probe — best layer {best.get('layer')}: "
+                  f"Spearman={best['spearman']:.3f}")
+except FileNotFoundError:
+    print("(probe_summary.json not found — see log)")
+PYEOF
+
+echo "Gemma 4 Stage 1 completed."

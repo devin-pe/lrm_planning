@@ -105,6 +105,10 @@ def parse_args() -> argparse.Namespace:
                         "or a list of {state_tuple, passed} (DeepSeek validation_results.json).")
     p.add_argument("--failed_only", action="store_true",
                    help="Skip the states the model already solves in --eval_results")
+    p.add_argument("--solved_only", action="store_true",
+                   help="Run ONLY the states the model already solves in --eval_results "
+                        "(control arm: interventions on initially-successful cases). "
+                        "Mutually exclusive with --failed_only.")
     p.add_argument("--always_steer", action="store_true",
                    help="Steer during CoT too (legacy). Default: hook is dormant "
                         "until the model emits 'moves = [' in its output.")
@@ -1248,35 +1252,47 @@ def main() -> None:
     if n_disks == 4 and len(states_all) != 81:
         raise RuntimeError(f"Expected 81 states, got {len(states_all)}")
 
-    # Optionally drop the problems the model already solves (per eval results).
+    # Optionally restrict the problem set from per-state eval results.
     # Accepts two schemas:
     #   Qwen-style: {records: [{state_tuple, category, ...}]} where success means
     #               category in CORRECT_CATEGORIES.
     #   DeepSeek-style: list of {state_tuple, passed, ...} where success is passed=True.
+    # --failed_only drops the already-solved states (recovery experiments);
+    # --solved_only keeps ONLY the already-solved states (control arm).
     skipped_solved: Set[State] = set()
-    if args.failed_only:
+    if args.failed_only or args.solved_only:
+        if args.failed_only and args.solved_only:
+            raise ValueError("--failed_only and --solved_only are mutually exclusive")
         eval_path = Path(args.eval_results)
         if not eval_path.exists():
             raise FileNotFoundError(
-                f"--failed_only needs {eval_path}; run evaluate_model.py first")
+                f"--failed_only/--solved_only need {eval_path}; "
+                f"run evaluate_model.py first")
         with open(eval_path) as f:
             eval_data = json.load(f)
+        solved_states: Set[State] = set()
         if isinstance(eval_data, dict) and "records" in eval_data:
             for r in eval_data["records"]:
                 if r.get("category") in CORRECT_CATEGORIES:
-                    skipped_solved.add(tuple(int(x) for x in r["state_tuple"]))
+                    solved_states.add(tuple(int(x) for x in r["state_tuple"]))
         elif isinstance(eval_data, list):
             for r in eval_data:
                 if r.get("passed"):
                     st = r.get("state_tuple") or r.get("state")
                     if st is not None:
-                        skipped_solved.add(tuple(int(x) for x in st))
+                        solved_states.add(tuple(int(x) for x in st))
         else:
             raise ValueError(f"Unrecognized schema in {eval_path}")
+    if args.failed_only:
+        skipped_solved = solved_states
         before = len(states_all)
         states_all_for_run = [s for s in states_all if s not in skipped_solved]
         print(f"[INFO] --failed_only: dropped {before - len(states_all_for_run)} "
               f"already-solved states; running on {len(states_all_for_run)}")
+    elif args.solved_only:
+        states_all_for_run = [s for s in states_all if s in solved_states]
+        print(f"[INFO] --solved_only: running ONLY on {len(states_all_for_run)} "
+              f"initially-solved states (control arm)")
     else:
         states_all_for_run = states_all
 

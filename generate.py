@@ -49,6 +49,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--presence_penalty", type=float, default=1.5)
     parser.add_argument("--repetition_penalty", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--enable_thinking", action="store_true",
+                        help="Pass enable_thinking=True to the chat template (Gemma 4 "
+                             "reasoning mode; the template default is OFF). No effect on "
+                             "templates that do not define the flag (Qwen, DeepSeek).")
     parser.add_argument(
         "--disable_guided_regex",
         action="store_true",
@@ -60,6 +64,18 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Use vLLM reasoning parser mode (reasoning hidden from generated_texts). "
             "By default reasoning is kept visible in generated_texts."
+        ),
+    )
+    parser.add_argument(
+        "--reasoning_parser",
+        type=str,
+        default="",
+        help=(
+            "Scope the guided regex OUTSIDE the reasoning segment by registering a "
+            "vLLM reasoning parser (e.g. 'gemma4' for Gemma 4 thinking models, whose "
+            "channel-switch tokens <|channel>/<channel|> are masked by the plain "
+            "whole-output FSM). Reasoning stays visible in generated_texts; the moves "
+            "regex applies only to the final answer."
         ),
     )
     return parser.parse_args()
@@ -147,7 +163,8 @@ def extract_post_think_text(generated_text: str) -> str:
     return generated_text[think_pos + len("</think>") :]
 
 
-def build_prompts(tokenizer: AutoTokenizer, states: Sequence[State], n_disks: int) -> Tuple[List[str], List[List[int]]]:
+def build_prompts(tokenizer: AutoTokenizer, states: Sequence[State], n_disks: int,
+                  enable_thinking: bool = False) -> Tuple[List[str], List[List[int]]]:
     prompts: List[str] = []
     state_pegs: List[List[int]] = []
     goal_pegs = [[], [], list(range(n_disks, 0, -1))]
@@ -166,10 +183,12 @@ def build_prompts(tokenizer: AutoTokenizer, states: Sequence[State], n_disks: in
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        template_kwargs = {"enable_thinking": True} if enable_thinking else {}
         prompt_text = tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=True,
+            **template_kwargs,
         )
         prompts.append(prompt_text)
 
@@ -267,7 +286,8 @@ def main() -> None:
 
     print("[INFO] Enumerating 81 states")
     states = enumerate_states(args.n_disks)
-    prompts, state_pegs = build_prompts(tokenizer=tokenizer, states=states, n_disks=args.n_disks)
+    prompts, state_pegs = build_prompts(tokenizer=tokenizer, states=states, n_disks=args.n_disks,
+                                         enable_thinking=args.enable_thinking)
 
     print("[INFO] Initializing vLLM engine")
     t0 = time.time()
@@ -282,6 +302,19 @@ def main() -> None:
     }
     if args.download_dir:
         llm_kwargs["download_dir"] = args.download_dir
+
+    if args.reasoning_parser and not args.hide_reasoning:
+        try:
+            from vllm.config.structured_outputs import StructuredOutputsConfig
+        except Exception as e:
+            raise RuntimeError(
+                "--reasoning_parser needs this vLLM build to expose "
+                "StructuredOutputsConfig."
+            ) from e
+        so_cfg = StructuredOutputsConfig(reasoning_parser=args.reasoning_parser)
+        llm_kwargs["structured_outputs_config"] = so_cfg
+        print(f"[INFO] Reasoning parser '{args.reasoning_parser}' registered: guided "
+              "regex scoped outside the reasoning segment.")
 
     if args.hide_reasoning:
         try:

@@ -1,0 +1,108 @@
+#!/bin/bash
+
+#SBATCH --partition=gpu_a100
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=12
+#SBATCH --job-name=probe_cv
+#SBATCH --ntasks=1
+#SBATCH --time=02:00:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/probe_cv_%A.out
+
+# Cross-validation of the distance-matching probe with held-out configurations
+# (reviewer question). Reuses saved activations; no large-model forward passes.
+#
+# Override at submission time, e.g.:
+#   sbatch --export=ALL,FOLDS=10,SEEDS=0,1,2,3 jobs/probe_cv.job
+# or run a single stage:
+#   sbatch --export=ALL,STAGES=qwen_pos_a jobs/probe_cv.job
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+module load CUDA/12.8.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+STAGES=${STAGES:-toy,qwen_pos_a,deepseek_pos_a,qwen_generation,deepseek_generation}
+FOLDS=${FOLDS:-5}
+SEEDS=${SEEDS:-0,1,2}
+EPOCHS=${EPOCHS:-2000}
+LR=${LR:-1e-3}
+TOY_CHECKPOINT=${TOY_CHECKPOINT:-toh_transformer/checkpoints/n4/epoch_0050.pt}
+
+export PYTHONUNBUFFERED=1
+
+echo "========== Probe CV (held-out configurations) =========="
+echo "Stages:     $STAGES"
+echo "Folds:      $FOLDS"
+echo "Seeds:      $SEEDS"
+echo "Epochs:     $EPOCHS"
+echo "LR:         $LR"
+echo "Python:     $(which python)"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
+echo "========================================================="
+
+run_cv () {
+  # $1..: forwarded to probe_cv.py
+  python -u probe_cv.py \
+    --folds     "$FOLDS" \
+    --cv_seeds  "$SEEDS" \
+    --epochs    "$EPOCHS" \
+    --lr        "$LR" \
+    --device    cuda \
+    "$@"
+}
+
+for stage in ${STAGES//,/ }; do
+  echo ""
+  echo "===== Stage: $stage ====="
+  case "$stage" in
+    toy)
+      run_cv --mode toy --checkpoint "$TOY_CHECKPOINT" --name toy_epoch_0050
+      ;;
+    qwen_pos_a)
+      run_cv --mode lrm_pos_a \
+        --hidden outputs/qwen_probe/hidden_states.pt --name qwen36_posA
+      ;;
+    deepseek_pos_a)
+      run_cv --mode lrm_pos_a \
+        --hidden outputs/deepseek_r1_qwen32b_probe/hidden_states.pt --name deepseek_posA
+      ;;
+    qwen_generation)
+      run_cv --mode generation --positions A,B,C \
+        --hidden outputs/qwen_probe_generation/generation_hidden_states.pt \
+        --name qwen36_gen
+      ;;
+    deepseek_generation)
+      run_cv --mode generation --positions A,B,C \
+        --hidden outputs/deepseek_r1_qwen32b_probe_generation/generation_hidden_states.pt \
+        --name deepseek_gen
+      ;;
+    *)
+      echo "Unknown stage: $stage"; exit 1
+      ;;
+  esac
+done
+
+echo ""
+echo "========== Summary tables =========="
+for d in outputs/probe_cv/*/; do
+  echo "--- $d"
+  python - "$d/cv_results.json" <<'PYEOF'
+import json, sys
+rows = json.load(open(sys.argv[1]))["rows"]
+print(f"{'key':>10} | {'full rho':>8} | {'heldout rho':>16} | {'heldout r':>16} | {'heldout NS':>16}")
+for r in rows:
+    h, full = r["cv"]["heldout"], r.get("full") or {}
+    print(f"{str(r['key']):>10} | {full.get('spearman', float('nan')):8.3f} | "
+          f"{h['spearman_heldout']['mean']:.3f} ± {h['spearman_heldout']['std']:.3f} | "
+          f"{h['pearson_heldout']['mean']:.3f} ± {h['pearson_heldout']['std']:.3f} | "
+          f"{h['ns_acc_heldout']['mean']:.3f} ± {h['ns_acc_heldout']['std']:.3f}")
+PYEOF
+done
+
+echo "Probe CV completed."

@@ -1,0 +1,123 @@
+#!/bin/bash
+
+#SBATCH --partition=gpu_a100
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=8
+#SBATCH --job-name=probe_rankk
+#SBATCH --ntasks=1
+#SBATCH --time=01:30:00
+#SBATCH --output=/home/dpereira/lrm_planning/work/probe_rankk_%A.out
+
+# Step 1 follow-up experiments for the reviewer response:
+#   A) rank-k CV probe sweep (k=2,4,8,16,32): does ANY linear metric geometry
+#      survive held-out configurations at higher probe rank?
+#   B) toy "emergence" under CV: epochs 5/25/50, layer 5 — does held-out
+#      performance grow with training (honest version of Figure 2)?
+#
+# Override: sbatch --export=ALL,KS=2,4,8 jobs/probe_cv_rankk.job
+
+set -euo pipefail
+
+module purge
+module load 2025
+module load Python/3.13.1-GCCcore-14.2.0
+module load CUDA/12.8.0
+source /home/dpereira/lrm_planning/env/bin/activate
+
+REPO_ROOT=/home/dpereira/lrm_planning
+cd "$REPO_ROOT"
+
+KS=${KS:-2,4,8,16,32}
+EPOCHS=${EPOCHS:-5,25,50}
+FOLDS=${FOLDS:-5}
+SEEDS=${SEEDS:-0,1,2}
+PROBE_EPOCHS=${PROBE_EPOCHS:-2000}
+
+export PYTHONUNBUFFERED=1
+
+echo "========== Rank-k CV probe sweep + toy emergence =========="
+echo "k values:        $KS"
+echo "Toy epochs:      $EPOCHS"
+echo "Folds/seeds:     $FOLDS / $SEEDS"
+echo "Probe epochs:    $PROBE_EPOCHS"
+echo "==========================================================="
+
+# ── A) rank-k sweep ────────────────────────────────────────────────────────────
+for K in ${KS//,/ }; do
+  echo ""
+  echo "===== rank-k: k=$K ====="
+
+  echo "--- toy SEP (epoch 50, layer 5) k=$K ---"
+  python -u probe_cv.py --mode toy \
+    --checkpoint toh_transformer/checkpoints/n4/epoch_0050.pt \
+    --name rankk/toy_L5_k$K --layers 5 --probe_dim "$K" \
+    --folds "$FOLDS" --cv_seeds "$SEEDS" --epochs "$PROBE_EPOCHS" \
+    --device cuda --per_disk_cv
+
+  echo "--- Qwen3.6-27B Position A (layer 32) k=$K ---"
+  python -u probe_cv.py --mode lrm_pos_a \
+    --hidden outputs/qwen_probe/hidden_states.pt \
+    --name rankk/qwen36_posA_L32_k$K --layers 32 --probe_dim "$K" \
+    --folds "$FOLDS" --cv_seeds "$SEEDS" --epochs "$PROBE_EPOCHS" \
+    --device cuda
+
+  echo "--- DeepSeek-R1-Distill Position A (layer 32) k=$K ---"
+  python -u probe_cv.py --mode lrm_pos_a \
+    --hidden outputs/deepseek_r1_qwen32b_probe/hidden_states.pt \
+    --name rankk/deepseek_posA_L32_k$K --layers 32 --probe_dim "$K" \
+    --folds "$FOLDS" --cv_seeds "$SEEDS" --epochs "$PROBE_EPOCHS" \
+    --device cuda
+
+  echo "--- Qwen3.6-27B Position B (layer 28) k=$K ---"
+  python -u probe_cv.py --mode generation --positions B \
+    --hidden outputs/qwen_probe_generation/generation_hidden_states.pt \
+    --name rankk/qwen36_posB_L28_k$K --layers 28 --probe_dim "$K" \
+    --folds "$FOLDS" --cv_seeds "$SEEDS" --epochs "$PROBE_EPOCHS" \
+    --device cuda --per_disk_cv
+done
+
+# ── B) toy emergence under CV (epochs 5/25/50, layer 5, k=2) ──────────────────
+for EP in ${EPOCHS//,/ }; do
+  EP_PAD=$(printf "%04d" "$EP")
+  echo ""
+  echo "===== emergence: toy epoch $EP (layer 5, k=2) ====="
+  python -u probe_cv.py --mode toy \
+    --checkpoint "toh_transformer/checkpoints/n4/epoch_${EP_PAD}.pt" \
+    --name "emergence/epoch_${EP_PAD}" --layers 5 --probe_dim 2 \
+    --folds "$FOLDS" --cv_seeds "$SEEDS" --epochs "$PROBE_EPOCHS" \
+    --device cuda --per_disk_cv
+done
+
+# ── Summary ────────────────────────────────────────────────────────────────────
+echo ""
+echo "========== Summary: rank-k sweep =========="
+python - <<'PYEOF'
+import json
+from pathlib import Path
+
+print(f"{'run':>28} | {'k':>3} | {'insample rho':>12} | {'heldout rho':>20} | {'heldout NS':>20} | per-disk CV")
+for p in sorted(Path("outputs/probe_cv/rankk").glob("*/cv_results.json")):
+    d = json.load(open(p))
+    for r in d["rows"]:
+        h, full = r["cv"]["heldout"], r.get("full") or {}
+        k = r["cv"].get("probe_dim", 2)
+        disks = r.get("per_disk_cv")
+        ds = f"{min(disks):.2f}-{max(disks):.2f}" if disks else "  -  "
+        print(f"{p.parent.name:>28} | {k:>3} | {full.get('spearman', float('nan')):12.3f} | "
+              f"{h['spearman_heldout']['mean']:.3f} ± {h['spearman_heldout']['std']:.3f}     | "
+              f"{h['ns_acc_heldout']['mean']:.3f} ± {h['ns_acc_heldout']['std']:.3f}     | {ds}")
+
+print("\n========== Summary: toy emergence under CV ==========")
+print(f"{'epoch':>8} | {'insample rho':>12} | {'heldout rho':>20} | {'heldout NS':>20} | per-disk CV (LOO)")
+for p in sorted(Path("outputs/probe_cv/emergence").glob("*/cv_results.json")):
+    d = json.load(open(p))
+    for r in d["rows"]:
+        h, full = r["cv"]["heldout"], r.get("full") or {}
+        disks = r.get("per_disk_cv")
+        ds = f"{min(disks):.2f}-{max(disks):.2f}" if disks else "  -  "
+        print(f"{p.parent.name.split('_')[1]:>8} | {full.get('spearman', float('nan')):12.3f} | "
+              f"{h['spearman_heldout']['mean']:.3f} ± {h['spearman_heldout']['std']:.3f}     | "
+              f"{h['ns_acc_heldout']['mean']:.3f} ± {h['ns_acc_heldout']['std']:.3f}     | {ds}")
+PYEOF
+
+echo "Rank-k sweep + emergence completed."
